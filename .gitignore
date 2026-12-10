@@ -1,0 +1,13 @@
+# Rust & WebAssembly
+/target
+**/pkg
+frontend/src/wasm-core
+
+# Node / Frontend
+node_modules
+frontend/dist
+.pnpm-store
+
+# Secrets & Environnement
+.env
+*.local

@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: mdle_postgres
+    environment:
+      POSTGRES_USER: mdle_admin
+      POSTGRES_PASSWORD: mdle_dev_password
+      POSTGRES_DB: mdle_platform
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:
