@@ -44,6 +44,7 @@ async fn main() {
     let app = Router::new()
         .nest("/api/auth", routes::auth::router())
         .nest("/api/foyer", routes::foyer::router())
+        .nest("/api/pass", routes::pass::router())
         .layer(cors)
         .with_state(state);
 

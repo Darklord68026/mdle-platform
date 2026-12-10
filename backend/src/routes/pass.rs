@@ -1,0 +1,127 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use uuid::Uuid;
+
+use crate::{
+    error::AppError,
+    models::pass::{VerifiedStudent, VerifyPassRequest, VerifyPassResponse},
+    state::AppState,
+};
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub fn router() -> Router<AppState> {
+    Router::new().route("/verify", post(verify_pass))
+}
+
+async fn verify_pass(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<VerifyPassRequest>,
+) -> Result<Json<VerifyPassResponse>, AppError> {
+    let _staff = state.require_staff(&headers)?;
+
+    let parts: Vec<&str> = payload.token.trim().split('.').collect();
+    if parts.len() != 3 {
+        return Ok(Json(VerifyPassResponse {
+            valid: false,
+            reason: Some("Format de QR code invalide".into()),
+            student: None,
+        }));
+    }
+
+    let Ok(user_id) = Uuid::parse_str(parts[0]) else {
+        return Ok(Json(VerifyPassResponse {
+            valid: false,
+            reason: Some("Identifiant élève corrompu".into()),
+            student: None,
+        }));
+    };
+
+    let Ok(window) = parts[1].parse::<u64>() else {
+        return Ok(Json(VerifyPassResponse {
+            valid: false,
+            reason: Some("Horodatage du pass invalide".into()),
+            student: None,
+        }));
+    };
+
+    let Ok(provided_sig) = hex::decode(parts[2]) else {
+        return Ok(Json(VerifyPassResponse {
+            valid: false,
+            reason: Some("Signature hexadécimale invalide".into()),
+            student: None,
+        }));
+    };
+
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| AppError::Internal("Horloge système invalide".into()))?
+        .as_secs();
+    let current_window = now_sec / 30;
+
+    if window.abs_diff(current_window) > 1 {
+        return Ok(Json(VerifyPassResponse {
+            valid: false,
+            reason: Some("QR code expiré (validité de 30s dépassée)".into()),
+            student: None,
+        }));
+    }
+
+    let row = sqlx::query!(
+        r#"
+        SELECT id, first_name, last_name, class_name, role, is_adherent, pass_secret
+        FROM profiles
+        WHERE id = $1
+        "#,
+        user_id
+    )
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some(record) = row else {
+        return Ok(Json(VerifyPassResponse {
+            valid: false,
+            reason: Some("Compte introuvable".into()),
+            student: None,
+        }));
+    };
+
+    let mut mac = HmacSha256::new_from_slice(record.pass_secret.as_bytes())
+        .map_err(|_| AppError::Internal("Secret utilisateur invalide".into()))?;
+    mac.update(format!("{}:{}", user_id, window).as_bytes());
+
+    if mac.verify_slice(&provided_sig).is_err() {
+        return Ok(Json(VerifyPassResponse {
+            valid: false,
+            reason: Some("Signature cryptographique invalide".into()),
+            student: None,
+        }));
+    }
+
+    let student = VerifiedStudent {
+        id: record.id,
+        first_name: record.first_name,
+        last_name: record.last_name,
+        class_name: record.class_name,
+        role: record.role,
+        is_adherent: record.is_adherent,
+    };
+
+    if !student.is_adherent {
+        return Ok(Json(VerifyPassResponse {
+            valid: false,
+            reason: Some("Cotisation MDLE non validée (non adhérent)".into()),
+            student: Some(student),
+        }));
+    }
+
+    Ok(Json(VerifyPassResponse {
+        valid: true,
+        reason: None,
+        student: Some(student),
+    }))
+}
