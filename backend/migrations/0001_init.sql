@@ -18,5 +18,5 @@ CREATE TABLE IF NOT EXISTS foyer_status (
 
 -- Initialisation de l'état par défaut du foyer
 INSERT INTO foyer_status (id, is_open, staff_note)
-VALUES (1, FALSE, 'Fermé - Ouverture à 12h00')
+VALUES (1, FALSE, 'Fermé - OUverture à 12h00')
 ON CONFLICT (id) DO NOTHING;

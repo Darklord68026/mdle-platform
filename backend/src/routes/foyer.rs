@@ -1,9 +1,9 @@
-// src/routes/foyer.rs
-
-use axum::{extract::State, routing::get, Json, Router};
+use axum::{extract::State, http::HeaderMap, routing::get, Json, Router};
 
 use crate::{
-    error::AppError, models::foyer::{FoyerStatus, UpdateFoyerRequest}, state::AppState,
+    error::AppError,
+    models::foyer::{FoyerStatus, UpdateFoyerRequest},
+    state::AppState,
 };
 
 pub fn router() -> Router<AppState> {
@@ -27,8 +27,11 @@ async fn get_foyer_status(State(state): State<AppState>) -> Result<Json<FoyerSta
 
 async fn update_foyer_status(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<UpdateFoyerRequest>,
 ) -> Result<Json<FoyerStatus>, AppError> {
+    let _staff = state.require_staff(&headers)?;
+
     let updated = sqlx::query_as!(
         FoyerStatus,
         r#"
