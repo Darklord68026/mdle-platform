@@ -2,3 +2,4 @@
 pub mod foyer;
 pub mod auth;
 pub mod pass;
+pub mod user;

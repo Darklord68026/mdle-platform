@@ -73,7 +73,7 @@ async fn verify_pass(
 
     let row = sqlx::query!(
         r#"
-        SELECT id, first_name, last_name, class_name, role, is_adherent, pass_secret
+        SELECT id, first_name, last_name, class_name, role, is_adherent, pass_secret, last_used_window
         FROM profiles
         WHERE id = $1
         "#,
@@ -118,6 +118,25 @@ async fn verify_pass(
             student: Some(student),
         }));
     }
+
+    let window_i64 = i64::try_from(window)
+        .map_err(|_| AppError::BadRequest("Fenêtre temporelle invalide".into()))?;
+
+    if window_i64 <= record.last_used_window {
+        return Ok(Json(VerifyPassResponse {
+            valid: false,
+            reason: Some("Ce QR code a déjà été scanné (usage unique)".into()),
+            student: Some(student),
+        }));
+    }
+
+    sqlx::query!(
+        "UPDATE profiles SET last_used_window = $1 WHERE id = $2",
+        window_i64,
+        user_id
+    )
+    .execute(&state.db)
+    .await?;
 
     Ok(Json(VerifyPassResponse {
         valid: true,
