@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import jsQR from 'jsqr';
 import {
   DoorOpen,
   QrCode,
@@ -11,20 +12,6 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import type { FoyerStatus, VerifyPassResponse } from '../types';
-
-interface DetectedBarcode {
-  rawValue: string;
-}
-
-interface BarcodeDetectorInstance {
-  detect(source: HTMLVideoElement): Promise<DetectedBarcode[]>;
-}
-
-declare global {
-  interface Window {
-    BarcodeDetector?: new (options?: { formats: string[] }) => BarcodeDetectorInstance;
-  }
-}
 
 interface StudentItem {
   id: string;
@@ -54,6 +41,7 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [students, setStudents] = useState<StudentItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -69,30 +57,33 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
       .catch(() => setStudents([]));
   }, [token]);
 
-  async function verifyToken(rawToken: string) {
-    if (!rawToken.trim()) return;
-    setScanning(true);
-    setScanResult(null);
-    try {
-      const res = await apiFetch<VerifyPassResponse>(
-        '/pass/verify',
-        {
-          method: 'POST',
-          body: JSON.stringify({ token: rawToken.trim() }),
-        },
-        token,
-      );
-      setScanResult(res);
-    } catch (err) {
-      setScanResult({
-        valid: false,
-        reason: err instanceof Error ? err.message : 'Erreur de vérification',
-        student: null,
-      });
-    } finally {
-      setScanning(false);
-    }
-  }
+  const verifyToken = useCallback(
+    async (rawToken: string) => {
+      if (!rawToken.trim()) return;
+      setScanning(true);
+      setScanResult(null);
+      try {
+        const res = await apiFetch<VerifyPassResponse>(
+          '/pass/verify',
+          {
+            method: 'POST',
+            body: JSON.stringify({ token: rawToken.trim() }),
+          },
+          token,
+        );
+        setScanResult(res);
+      } catch (err) {
+        setScanResult({
+          valid: false,
+          reason: err instanceof Error ? err.message : 'Erreur de vérification',
+          student: null,
+        });
+      } finally {
+        setScanning(false);
+      }
+    },
+    [token],
+  );
 
   useEffect(() => {
     if (!cameraActive) return;
@@ -103,9 +94,10 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
 
     async function startCamera() {
       setCameraError(null);
-      if (!window.BarcodeDetector) {
+
+      if (!navigator.mediaDevices?.getUserMedia) {
         setCameraError(
-          'Scanner caméra non supporté par ce navigateur (utilisez Chromium/Chrome ou collez le jeton ci-dessous).',
+          'Caméra inaccessible : vérifiez que la page est ouverte en HTTPS ou sur localhost.',
         );
         setCameraActive(false);
         return;
@@ -113,36 +105,49 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
 
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' },
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
         });
+
         if (cancelled || !videoRef.current) return;
 
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
 
-        const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+        timerId = window.setInterval(() => {
+          const video = videoRef.current;
+          const canvas = canvasRef.current;
+          if (!video || !canvas || video.readyState < video.HAVE_ENOUGH_DATA) return;
 
-        timerId = window.setInterval(async () => {
-          if (!videoRef.current || videoRef.current.readyState < 2) return;
-          try {
-            const barcodes = await detector.detect(videoRef.current);
-            if (barcodes.length > 0 && barcodes[0].rawValue) {
-              const detected = barcodes[0].rawValue;
-              setScanInput(detected);
-              setCameraActive(false);
-              await verifyToken(detected);
-            }
-          } catch {
-            // Ignorer les erreurs ponctuelles d'image vidéo
+          const width = video.videoWidth;
+          const height = video.videoHeight;
+          if (width === 0 || height === 0) return;
+
+          canvas.width = width;
+          canvas.height = height;
+
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) return;
+
+          ctx.drawImage(video, 0, 0, width, height);
+          const imageData = ctx.getImageData(0, 0, width, height);
+          const code = jsQR(imageData.data, imageData.width, imageData.height);
+
+          if (code?.data) {
+            setScanInput(code.data);
+            setCameraActive(false);
+            void verifyToken(code.data);
           }
-        }, 400);
+        }, 250);
       } catch {
-        setCameraError("Impossible d'accéder à la caméra (permission refusée ou absente).");
+        setCameraError(
+          "Impossible d'accéder à la caméra (permission refusée, HTTPS requis ou capteur occupé).",
+        );
         setCameraActive(false);
       }
     }
 
-    startCamera();
+    void startCamera();
 
     return () => {
       cancelled = true;
@@ -151,7 +156,7 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
         stream.getTracks().forEach((track) => track.stop());
       }
     };
-  }, [cameraActive]);
+  }, [cameraActive, verifyToken]);
 
   async function handleFoyerSave(e: React.FormEvent) {
     e.preventDefault();
@@ -205,7 +210,7 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
     <div className="space-y-6">
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="mb-4 flex items-center gap-2">
-          <DoorOpen className="h-5 w-5 text-indigo-600" />
+          <DoorOpen className="h-5 w-5 text-indigo-600"/>
           <h2 className="text-lg font-bold text-slate-900">Pilotage du Foyer</h2>
         </div>
 
@@ -248,7 +253,7 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <QrCode className="h-5 w-5 text-indigo-600" />
+            <QrCode className="h-5 w-5 text-indigo-600"/>
             <h2 className="text-lg font-bold text-slate-900">Contrôle d'accès QR</h2>
           </div>
 
@@ -259,19 +264,27 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
           >
             {cameraActive ? (
               <>
-                <CameraOff className="h-3.5 w-3.5 text-rose-600" /> Couper caméra
+                <CameraOff className="h-3.5 w-3.5 text-rose-600"/> Couper caméra
               </>
             ) : (
               <>
-                <Camera className="h-3.5 w-3.5 text-indigo-600" /> Scanner caméra
+                <Camera className="h-3.5 w-3.5 text-indigo-600"/> Scanner caméra
               </>
             )}
           </button>
         </div>
 
+        <canvas ref={canvasRef} className="hidden" />
+
         {cameraActive && (
           <div className="mb-4 overflow-hidden rounded-xl border border-slate-200 bg-black">
-            <video ref={videoRef} className="aspect-video w-full object-cover" muted playsInline />
+            <video
+              ref={videoRef}
+              className="aspect-video w-full object-cover"
+              autoPlay
+              muted
+              playsInline
+            />
           </div>
         )}
 
@@ -307,12 +320,12 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
             <div className="flex items-center gap-2 font-bold">
               {scanResult.valid ? (
                 <>
-                  <CheckCircle2 className="h-5 w-5 text-emerald-600" />
+                  <CheckCircle2 className="h-5 w-5 text-emerald-600"/>
                   <span>ACCÈS AUTORISÉ</span>
                 </>
               ) : (
                 <>
-                  <XCircle className="h-5 w-5 text-red-600" />
+                  <XCircle className="h-5 w-5 text-red-600"/>
                   <span>ACCÈS REFUSÉ</span>
                 </>
               )}
@@ -334,13 +347,13 @@ export function StaffPanel({ token, foyer, onFoyerUpdated }: StaffPanelProps) {
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Users className="h-5 w-5 text-indigo-600" />
+            <Users className="h-5 w-5 text-indigo-600"/>
             <h2 className="text-lg font-bold text-slate-900">Adhérents ({students.length})</h2>
           </div>
         </div>
 
         <div className="relative mb-3">
-          <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
+          <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400"/>
           <input
             type="text"
             placeholder="Rechercher par nom ou classe..."
