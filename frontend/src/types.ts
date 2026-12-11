@@ -46,3 +46,31 @@ export interface AccessLogsResponse {
   today_count: number;
   logs: AccessLogItem[];
 }
+
+export interface ConsoleItem {
+  id: string;
+  name: string;
+  games_info: string;
+  is_active: boolean;
+}
+
+export interface OpeningWindowItem {
+  id: string;
+  day_of_week: number;
+  start_minute: number;
+  end_minute: number;
+  label: string;
+}
+
+export interface ConsoleBookingItem {
+  id: string;
+  console_id: string;
+  console_name: string;
+  user_id: string;
+  user_first_name: string;
+  user_last_name: string;
+  user_class: string;
+  start_at: number;
+  end_at: number;
+  checked_in: boolean;
+}
