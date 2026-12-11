@@ -86,13 +86,24 @@ impl AppState {
         Ok(token_data.claims)
     }
 
-    pub fn require_staff(&self, headers: &HeaderMap) -> Result<Claims, AppError> {
-        let claims = self.verify_user(headers)?;
-        if claims.role != "staff" {
+    pub async fn require_staff(&self, headers: &HeaderMap) -> Result<Claims, AppError> {
+        let mut claims = self.verify_user(headers)?;
+
+        let role = sqlx::query_scalar!(
+            "SELECT role FROM profiles WHERE id = $1",
+            claims.sub
+        )
+        .fetch_optional(&self.db)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("Compte introuvable".into()))?;
+
+        if role != "staff" {
             return Err(AppError::Forbidden(
                 "Accès réservé aux membres du bureau MDLE".into(),
             ));
         }
+
+        claims.role = role;
         Ok(claims)
     }
 }

@@ -1,4 +1,4 @@
-const API_URL = `/api`;
+const API_URL = '/api';
 
 export async function apiFetch<T>(
   path: string,
@@ -16,9 +16,22 @@ export async function apiFetch<T>(
     headers,
   });
 
-  const data = await res.json();
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error(`Réponse invalide du serveur (HTTP ${res.status})`);
+    }
+  }
+
   if (!res.ok) {
-    throw new Error(data.error || 'Erreur serveur');
+    const message =
+      typeof data === 'object' && data !== null && 'error' in data
+        ? String((data as { error: unknown }).error)
+        : `Erreur serveur (HTTP ${res.status})`;
+    throw new Error(message);
   }
   return data as T;
 }

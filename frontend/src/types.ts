@@ -18,6 +18,7 @@ export interface FoyerStatus {
   is_open: boolean;
   staff_note: string;
   updated_at: string;
+  server_time?: number;
 }
 
 export interface VerifyPassResponse {
@@ -31,4 +32,17 @@ export interface VerifyPassResponse {
     role: string;
     is_adherent: boolean;
   } | null;
+}
+
+export interface AccessLogItem {
+  id: string;
+  student_first_name: string;
+  student_last_name: string;
+  student_class: string;
+  scanned_at: number;
+}
+
+export interface AccessLogsResponse {
+  today_count: number;
+  logs: AccessLogItem[];
 }

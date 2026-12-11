@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{
     auth::{generate_pass_secret, hash_password, verify_password},
     error::AppError,
-    models::user::{AuthResponse, LoginRequest, RegisterRequest, UserProfile},
+    models::users::{AuthResponse, LoginRequest, RegisterRequest, UserProfile},
     state::AppState,
 };
 

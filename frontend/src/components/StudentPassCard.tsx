@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { Copy, Check, ShieldCheck, ShieldAlert } from 'lucide-react';
+import { ShieldCheck, ShieldAlert } from 'lucide-react';
 import init, {
   generate_dynamic_pass,
   get_pass_remaining_seconds,
@@ -9,13 +9,13 @@ import type { UserProfile } from '../types';
 
 interface StudentPassCardProps {
   user: UserProfile;
+  clockOffsetSec?: number;
 }
 
-export function StudentPassCard({ user }: StudentPassCardProps) {
+export function StudentPassCard({ user, clockOffsetSec = 0 }: StudentPassCardProps) {
   const [wasmReady, setWasmReady] = useState(false);
   const [qrToken, setQrToken] = useState('');
   const [remaining, setRemaining] = useState(30);
-  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     init().then(() => setWasmReady(true));
@@ -25,7 +25,8 @@ export function StudentPassCard({ user }: StudentPassCardProps) {
     if (!wasmReady) return;
 
     const tick = () => {
-      const nowSec = BigInt(Math.floor(Date.now() / 1000));
+      const syncedUnixSec = Math.floor(Date.now() / 1000) + clockOffsetSec;
+      const nowSec = BigInt(syncedUnixSec);
       setQrToken(generate_dynamic_pass(user.id, user.pass_secret, nowSec));
       setRemaining(get_pass_remaining_seconds(nowSec));
     };
@@ -33,13 +34,7 @@ export function StudentPassCard({ user }: StudentPassCardProps) {
     tick();
     const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
-  }, [wasmReady, user.id, user.pass_secret]);
-
-  function copyToken() {
-    navigator.clipboard.writeText(qrToken);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  }
+  }, [wasmReady, user.id, user.pass_secret, clockOffsetSec]);
 
   return (
     <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
@@ -87,16 +82,12 @@ export function StudentPassCard({ user }: StudentPassCardProps) {
               style={{ width: `${(remaining / 30) * 100}%` }}
             />
           </div>
+          {Math.abs(clockOffsetSec) >= 5 && (
+            <p className="mt-1.5 text-center text-[11px] text-indigo-600">
+              Horloge synchronisée avec le serveur ({clockOffsetSec > 0 ? `+${clockOffsetSec}` : clockOffsetSec}s)
+            </p>
+          )}
         </div>
-
-        <button
-          type="button"
-          onClick={copyToken}
-          className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100"
-        >
-          {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-          {copied ? 'Jeton copié' : 'Copier le jeton brut (test)'}
-        </button>
       </div>
     </div>
   );

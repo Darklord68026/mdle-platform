@@ -1,7 +1,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+use axum::{
+    extract::State,
+    http::HeaderMap,
+    routing::{get, post},
+    Json, Router,
+};
 use hmac::{Hmac, Mac};
+use serde::Serialize;
 use sha2::Sha256;
 use uuid::Uuid;
 
@@ -13,8 +19,62 @@ use crate::{
 
 type HmacSha256 = Hmac<Sha256>;
 
+#[derive(Debug, Serialize)]
+pub struct AccessLogItem {
+    pub id: Uuid,
+    pub student_first_name: String,
+    pub student_last_name: String,
+    pub student_class: String,
+    pub scanned_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccessLogsResponse {
+    pub today_count: i64,
+    pub logs: Vec<AccessLogItem>,
+}
+
 pub fn router() -> Router<AppState> {
-    Router::new().route("/verify", post(verify_pass))
+    Router::new()
+        .route("/verify", post(verify_pass))
+        .route("/logs", get(list_access_logs))
+}
+
+async fn list_access_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AccessLogsResponse>, AppError> {
+    let _staff = state.require_staff(&headers).await?;
+
+    let today_count = sqlx::query_scalar!(
+        r#"
+        SELECT COUNT(*) AS "count!"
+        FROM access_logs
+        WHERE scanned_at >= CURRENT_DATE
+        "#
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let logs = sqlx::query_as!(
+        AccessLogItem,
+        r#"
+        SELECT
+            a.id,
+            p.first_name AS student_first_name,
+            p.last_name AS student_last_name,
+            p.class_name AS student_class,
+            EXTRACT(EPOCH FROM a.scanned_at)::BIGINT AS "scanned_at!"
+        FROM access_logs a
+        JOIN profiles p ON p.id = a.student_id
+        ORDER BY a.scanned_at DESC
+        LIMIT 20
+        "#
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(AccessLogsResponse { today_count, logs }))
 }
 
 async fn verify_pass(
@@ -22,7 +82,7 @@ async fn verify_pass(
     headers: HeaderMap,
     Json(payload): Json<VerifyPassRequest>,
 ) -> Result<Json<VerifyPassResponse>, AppError> {
-    let _staff = state.require_staff(&headers)?;
+    let staff = state.require_staff(&headers).await?;
 
     let parts: Vec<&str> = payload.token.trim().split('.').collect();
     if parts.len() != 3 {
@@ -134,6 +194,14 @@ async fn verify_pass(
         "UPDATE profiles SET last_used_window = $1 WHERE id = $2",
         window_i64,
         user_id
+    )
+    .execute(&state.db)
+    .await?;
+
+    sqlx::query!(
+        "INSERT INTO access_logs (student_id, scanned_by) VALUES ($1, $2)",
+        user_id,
+        staff.sub
     )
     .execute(&state.db)
     .await?;

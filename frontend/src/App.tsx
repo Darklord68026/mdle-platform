@@ -9,22 +9,37 @@ import type { AuthResponse, FoyerStatus, UserProfile } from './types';
 export function App() {
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('mdle_token'));
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [clockOffsetSec, setClockOffsetSec] = useState(0);
   const [foyer, setFoyer] = useState<FoyerStatus>({
     is_open: false,
     staff_note: 'Chargement du statut...',
     updated_at: '',
   });
 
+  function applyFoyerStatus(data: FoyerStatus) {
+    setFoyer(data);
+    if (typeof data.server_time === 'number' && data.server_time > 0) {
+      const localSec = Math.floor(Date.now() / 1000);
+      setClockOffsetSec(data.server_time - localSec);
+    }
+  }
+
   useEffect(() => {
-    apiFetch<FoyerStatus>('/foyer/status')
-      .then(setFoyer)
-      .catch(() =>
-        setFoyer({
-          is_open: false,
-          staff_note: 'Serveur API hors ligne',
-          updated_at: '',
-        }),
-      );
+    const fetchFoyer = () => {
+      apiFetch<FoyerStatus>('/foyer/status')
+        .then(applyFoyerStatus)
+        .catch(() =>
+          setFoyer({
+            is_open: false,
+            staff_note: 'Serveur API hors ligne',
+            updated_at: '',
+          }),
+        );
+    };
+
+    fetchFoyer();
+    const interval = setInterval(fetchFoyer, 15000);
+    return () => clearInterval(interval);
   }, []);
 
   useEffect(() => {
@@ -106,9 +121,14 @@ export function App() {
           <AuthForm onSuccess={handleAuthSuccess} />
         ) : (
           <div className={`grid gap-6 ${user.role === 'staff' ? 'md:grid-cols-2' : 'mx-auto max-w-md'}`}>
-            <StudentPassCard user={user} />
+            <StudentPassCard user={user} clockOffsetSec={clockOffsetSec} />
             {user.role === 'staff' && token && (
-              <StaffPanel token={token} foyer={foyer} onFoyerUpdated={setFoyer} />
+              <StaffPanel
+                token={token}
+                currentUserId={user.id}
+                foyer={foyer}
+                onFoyerUpdated={applyFoyerStatus}
+              />
             )}
           </div>
         )}

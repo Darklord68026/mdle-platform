@@ -45,7 +45,7 @@ async fn main() {
         .nest("/api/auth", routes::auth::router())
         .nest("/api/foyer", routes::foyer::router())
         .nest("/api/pass", routes::pass::router())
-        .nest("/api/users", routes::user::router())
+        .merge(routes::users::router())
         .layer(cors)
         .with_state(state);
 
