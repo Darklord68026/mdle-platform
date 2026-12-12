@@ -47,6 +47,7 @@ async fn main() {
         .nest("/api/pass", routes::pass::router())
         .merge(routes::users::router())
         .merge(routes::consoles::router())
+        .merge(routes::community::router())
         .layer(cors)
         .with_state(state);
 

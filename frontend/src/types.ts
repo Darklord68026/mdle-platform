@@ -4,9 +4,22 @@ export interface UserProfile {
   first_name: string;
   last_name: string;
   class_name: string;
-  role: 'student' | 'staff' | string;
+  role: 'student' | 'staff' | 'admin' | string;
   is_adherent: boolean;
   pass_secret: string;
+}
+
+export interface ManagedUserItem {
+  id: string;
+  email: string;
+  first_name: string;
+  last_name: string;
+  class_name: string;
+  role: 'student' | 'staff' | 'admin' | string;
+  is_adherent: boolean;
+  adherent_validated_at: number | null;
+  adherent_validated_by: string | null;
+  created_at: number;
 }
 
 export interface AuthResponse {
@@ -95,4 +108,31 @@ export interface ConsoleCashboxSummary {
   today_pending_cents: number;
   today_paid_sessions: number;
   month_paid_cents: number;
+}
+
+export interface AnnouncementItem {
+  id: string;
+  title: string;
+  body: string;
+  tag: string;
+  is_pinned: boolean;
+  author_name: string;
+  created_at: number;
+}
+
+export interface PollOptionItem {
+  id: string;
+  label: string;
+  votes: number;
+}
+
+export interface PollItem {
+  id: string;
+  question: string;
+  is_open: boolean;
+  created_by_name: string;
+  created_at: number;
+  total_votes: number;
+  my_option_id: string | null;
+  options: PollOptionItem[];
 }

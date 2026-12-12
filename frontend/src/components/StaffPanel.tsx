@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import {
   DoorOpen,
@@ -11,30 +11,30 @@ import {
   Search,
   History,
   Shield,
+  UserPlus,
+  KeyRound,
+  Trash2,
+  Pencil,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import type {
   AccessLogsResponse,
   FoyerStatus,
+  ManagedUserItem,
   VerifyPassResponse,
 } from '../types';
-
-interface StudentItem {
-  id: string;
-  email: string;
-  first_name: string;
-  last_name: string;
-  class_name: string;
-  role: string;
-  is_adherent: boolean;
-}
 
 interface StaffPanelProps {
   token: string;
   currentUserId: string;
+  currentUserRole?: string;
   foyer: FoyerStatus;
   onFoyerUpdated: (updated: FoyerStatus) => void;
 }
+
+type UserFilter = 'all' | 'adherent' | 'pending' | 'bureau';
 
 function playScanSound(success: boolean) {
   try {
@@ -62,7 +62,13 @@ function playScanSound(success: boolean) {
   }
 }
 
-export function StaffPanel({ token, currentUserId, foyer, onFoyerUpdated }: StaffPanelProps) {
+export function StaffPanel({
+  token,
+  currentUserId,
+  currentUserRole = 'staff',
+  foyer,
+  onFoyerUpdated,
+}: StaffPanelProps) {
   const [isOpen, setIsOpen] = useState(foyer.is_open);
   const [staffNote, setStaffNote] = useState(foyer.staff_note);
   const [savingFoyer, setSavingFoyer] = useState(false);
@@ -76,10 +82,33 @@ export function StaffPanel({ token, currentUserId, foyer, onFoyerUpdated }: Staf
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [students, setStudents] = useState<StudentItem[]>([]);
+  const [students, setStudents] = useState<ManagedUserItem[]>([]);
   const [usersError, setUsersError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [filterMode, setFilterMode] = useState<UserFilter>('all');
   const [logsData, setLogsData] = useState<AccessLogsResponse>({ today_count: 0, logs: [] });
+
+  // Inscription rapide au comptoir
+  const [showQuickCreate, setShowQuickCreate] = useState(false);
+  const [qcFirstName, setQcFirstName] = useState('');
+  const [qcLastName, setQcLastName] = useState('');
+  const [qcClass, setQcClass] = useState('');
+  const [qcEmail, setQcEmail] = useState('');
+  const [qcAdherent, setQcAdherent] = useState(true);
+
+  // Mot de passe provisoire généré
+  const [tempCredential, setTempCredential] = useState<{
+    label: string;
+    password: string;
+  } | null>(null);
+  const [copiedPwd, setCopiedPwd] = useState(false);
+
+  // Édition de classe & confirmation de suppression
+  const [editingClassUserId, setEditingClassUserId] = useState<string | null>(null);
+  const [editingClassValue, setEditingClassValue] = useState('');
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+
+  const isAdmin = currentUserRole === 'admin';
 
   useEffect(() => {
     setIsOpen(foyer.is_open);
@@ -100,7 +129,7 @@ export function StaffPanel({ token, currentUserId, foyer, onFoyerUpdated }: Staf
 
   const loadStudents = useCallback(() => {
     setUsersError(null);
-    apiFetch<StudentItem[]>('/users', {}, token)
+    apiFetch<ManagedUserItem[]>('/users', {}, token)
       .then(setStudents)
       .catch((err) => {
         setStudents([]);
@@ -242,10 +271,10 @@ export function StaffPanel({ token, currentUserId, foyer, onFoyerUpdated }: Staf
     }
   }
 
-  async function toggleAdherent(student: StudentItem) {
+  async function toggleAdherent(student: ManagedUserItem) {
     setUsersError(null);
     try {
-      const updated = await apiFetch<StudentItem>(
+      await apiFetch(
         '/users/adherent',
         {
           method: 'POST',
@@ -256,17 +285,16 @@ export function StaffPanel({ token, currentUserId, foyer, onFoyerUpdated }: Staf
         },
         token,
       );
-      setStudents((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      loadStudents();
     } catch (err) {
       setUsersError(err instanceof Error ? err.message : 'Erreur lors de la mise à jour cotisation');
     }
   }
 
-  async function toggleStaffRole(student: StudentItem) {
+  async function handleRoleChange(student: ManagedUserItem, nextRole: string) {
     setUsersError(null);
-    const nextRole = student.role === 'staff' ? 'student' : 'staff';
     try {
-      const updated = await apiFetch<StudentItem>(
+      await apiFetch(
         '/users/role',
         {
           method: 'POST',
@@ -277,21 +305,128 @@ export function StaffPanel({ token, currentUserId, foyer, onFoyerUpdated }: Staf
         },
         token,
       );
-      setStudents((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      loadStudents();
     } catch (err) {
       setUsersError(err instanceof Error ? err.message : 'Erreur lors du changement de rôle');
     }
   }
 
-  const filteredStudents = students.filter((s) => {
+  async function handleSaveClass(userId: string) {
+    if (!editingClassValue.trim()) return;
+    setUsersError(null);
+    try {
+      await apiFetch(
+        '/users/class',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            user_id: userId,
+            class_name: editingClassValue.trim(),
+          }),
+        },
+        token,
+      );
+      setEditingClassUserId(null);
+      loadStudents();
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'Erreur lors de la modification de classe');
+    }
+  }
+
+  async function handleResetPassword(student: ManagedUserItem) {
+    setUsersError(null);
+    try {
+      const res = await apiFetch<{ temporary_password: string }>(
+        '/users/reset-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({ user_id: student.id }),
+        },
+        token,
+      );
+      setTempCredential({
+        label: `Code provisoire pour ${student.first_name} ${student.last_name}`,
+        password: res.temporary_password,
+      });
+      setCopiedPwd(false);
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'Erreur lors de la réinitialisation');
+    }
+  }
+
+  async function handleQuickCreate(e: React.FormEvent) {
+    e.preventDefault();
+    setUsersError(null);
+    try {
+      const res = await apiFetch<{ user: ManagedUserItem; temporary_password: string }>(
+        '/users/quick-create',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            first_name: qcFirstName.trim(),
+            last_name: qcLastName.trim(),
+            class_name: qcClass.trim(),
+            email: qcEmail.trim(),
+            is_adherent: qcAdherent,
+          }),
+        },
+        token,
+      );
+      setTempCredential({
+        label: `Compte créé pour ${res.user.first_name} ${res.user.last_name} (${res.user.email})`,
+        password: res.temporary_password,
+      });
+      setCopiedPwd(false);
+      setQcFirstName('');
+      setQcLastName('');
+      setQcClass('');
+      setQcEmail('');
+      setShowQuickCreate(false);
+      loadStudents();
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'Erreur lors de la création du compte');
+    }
+  }
+
+  async function handleDeleteUser(userId: string) {
+    setUsersError(null);
+    try {
+      await apiFetch(
+        '/users/delete',
+        {
+          method: 'POST',
+          body: JSON.stringify({ user_id: userId }),
+        },
+        token,
+      );
+      setConfirmDeleteUserId(null);
+      loadStudents();
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'Erreur lors de la suppression du compte');
+    }
+  }
+
+  const userStats = useMemo(() => {
+    const adherents = students.filter((s) => s.is_adherent).length;
+    const bureau = students.filter((s) => s.role === 'staff' || s.role === 'admin').length;
+    return { adherents, bureau };
+  }, [students]);
+
+  const filteredStudents = useMemo(() => {
     const q = searchQuery.toLowerCase();
-    return (
-      s.first_name.toLowerCase().includes(q) ||
-      s.last_name.toLowerCase().includes(q) ||
-      s.class_name.toLowerCase().includes(q) ||
-      s.email.toLowerCase().includes(q)
-    );
-  });
+    return students.filter((s) => {
+      if (filterMode === 'adherent' && !s.is_adherent) return false;
+      if (filterMode === 'pending' && s.is_adherent) return false;
+      if (filterMode === 'bureau' && s.role !== 'staff' && s.role !== 'admin') return false;
+      if (!q) return true;
+      return (
+        s.first_name.toLowerCase().includes(q) ||
+        s.last_name.toLowerCase().includes(q) ||
+        s.class_name.toLowerCase().includes(q) ||
+        s.email.toLowerCase().includes(q)
+      );
+    });
+  }, [students, searchQuery, filterMode]);
 
   return (
     <div className="space-y-6">
@@ -489,12 +624,121 @@ export function StaffPanel({ token, currentUserId, foyer, onFoyerUpdated }: Staf
       </div>
 
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-        <div className="mb-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Users className="h-5 w-5 text-indigo-600" />
-            <h2 className="text-lg font-bold text-slate-900">Adhérents & Bureau ({students.length})</h2>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Users className="h-5 w-5 text-indigo-600" />
+              <h2 className="text-lg font-bold text-slate-900">
+                Adhérents & Bureau ({students.length})
+              </h2>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              {userStats.adherents} cotisants • {userStats.bureau} membres du bureau
+            </p>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowQuickCreate((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-700"
+          >
+            <UserPlus className="h-3.5 w-3.5" />
+            <span>Inscrire au comptoir</span>
+          </button>
         </div>
+
+        {tempCredential && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+            <div>
+              <p className="font-bold">{tempCredential.label}</p>
+              <p className="mt-0.5">
+                Mot de passe provisoire :{' '}
+                <code className="rounded bg-white px-2 py-0.5 font-mono font-bold text-indigo-700">
+                  {tempCredential.password}
+                </code>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(tempCredential.password);
+                setCopiedPwd(true);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1.5 font-semibold text-slate-800 shadow-2xs hover:bg-slate-100"
+            >
+              {copiedPwd ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-600" /> Copié
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" /> Copier
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
+        {showQuickCreate && (
+          <form
+            onSubmit={handleQuickCreate}
+            className="mb-4 space-y-2.5 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 text-xs"
+          >
+            <p className="font-bold text-indigo-950">Création rapide d&apos;un compte élève</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                required
+                placeholder="Prénom"
+                value={qcFirstName}
+                onChange={(e) => setQcFirstName(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              />
+              <input
+                type="text"
+                required
+                placeholder="Nom"
+                value={qcLastName}
+                onChange={(e) => setQcLastName(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              />
+              <input
+                type="text"
+                required
+                placeholder="Classe (ex: 1ère G2)"
+                value={qcClass}
+                onChange={(e) => setQcClass(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              />
+              <input
+                type="email"
+                required
+                placeholder="Adresse e-mail"
+                value={qcEmail}
+                onChange={(e) => setQcEmail(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <label className="flex items-center gap-1.5 font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={qcAdherent}
+                  onChange={(e) => setQcAdherent(e.target.checked)}
+                  className="accent-emerald-600"
+                />
+                Cotisation encaissée immédiatement
+              </label>
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-900 px-3.5 py-1.5 font-semibold text-white hover:bg-slate-800"
+              >
+                Créer le compte
+              </button>
+            </div>
+          </form>
+        )}
 
         {usersError && (
           <p className="mb-3 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
@@ -502,62 +746,164 @@ export function StaffPanel({ token, currentUserId, foyer, onFoyerUpdated }: Staf
           </p>
         )}
 
-        <div className="relative mb-3">
+        <div className="relative mb-2.5">
           <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-slate-400" />
           <input
             type="text"
-            placeholder="Rechercher par nom ou classe..."
+            placeholder="Rechercher par nom, classe ou e-mail..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full rounded-lg border border-slate-300 py-2 pr-3 pl-9 text-xs focus:border-indigo-500 focus:outline-none"
           />
         </div>
 
+        <div className="mb-3 flex flex-wrap gap-1.5 text-[11px]">
+          {(
+            [
+              ['all', 'Tous'],
+              ['adherent', 'Cotisants'],
+              ['pending', 'Non cotisants'],
+              ['bureau', 'Bureau'],
+            ] as [UserFilter, string][]
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setFilterMode(mode)}
+              className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                filterMode === mode
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         {filteredStudents.length === 0 && !usersError ? (
           <p className="py-4 text-center text-xs text-slate-500">Aucun compte trouvé.</p>
         ) : (
-          <div className="max-h-80 divide-y divide-slate-100 overflow-y-auto">
-            {filteredStudents.map((student) => (
-              <div key={student.id} className="flex items-center justify-between gap-2 py-2.5 text-sm">
-                <div className="min-w-0 flex-1">
-                  <p className="truncate font-medium text-slate-900">
-                    {student.first_name} {student.last_name}{' '}
-                    <span className="text-xs text-slate-500">({student.class_name})</span>
-                  </p>
-                  <p className="truncate text-xs text-slate-500">{student.email}</p>
-                </div>
+          <div className="max-h-96 divide-y divide-slate-100 overflow-y-auto">
+            {filteredStudents.map((student) => {
+              const isSelf = student.id === currentUserId;
+              return (
+                <div
+                  key={student.id}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate font-medium text-slate-900">
+                        {student.first_name} {student.last_name}
+                      </span>
 
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {student.id !== currentUserId && (
+                      {editingClassUserId === student.id ? (
+                        <span className="inline-flex items-center gap-1">
+                          <input
+                            type="text"
+                            value={editingClassValue}
+                            onChange={(e) => setEditingClassValue(e.target.value)}
+                            className="w-24 rounded border border-slate-300 px-1.5 py-0.5 text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleSaveClass(student.id)}
+                            className="rounded bg-indigo-600 px-1.5 py-0.5 text-[11px] font-semibold text-white"
+                          >
+                            OK
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingClassUserId(student.id);
+                            setEditingClassValue(student.class_name);
+                          }}
+                          title="Modifier la classe"
+                          className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-600 hover:bg-slate-200"
+                        >
+                          <span>{student.class_name}</span>
+                          <Pencil className="h-2.5 w-2.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <p className="truncate text-xs text-slate-500">{student.email}</p>
+
+                    {student.is_adherent && student.adherent_validated_at && (
+                      <p className="mt-0.5 text-[11px] text-emerald-700">
+                        Cotisation validée le{' '}
+                        {new Date(student.adherent_validated_at * 1000).toLocaleDateString('fr-FR')}
+                        {student.adherent_validated_by ? ` par ${student.adherent_validated_by}` : ''}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-700">
+                      <Shield className="h-3 w-3 text-indigo-600" />
+                      <select
+                        disabled={isSelf || (!isAdmin && student.role === 'admin')}
+                        value={student.role}
+                        onChange={(e) => handleRoleChange(student, e.target.value)}
+                        className="bg-transparent focus:outline-none disabled:opacity-50"
+                      >
+                        <option value="student">Élève</option>
+                        <option value="staff">Bureau</option>
+                        <option value="admin">Admin</option>
+                      </select>
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => toggleStaffRole(student)}
-                      title={student.role === 'staff' ? 'Retirer du bureau' : 'Nommer membre du bureau'}
-                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                        student.role === 'staff'
-                          ? 'bg-indigo-100 text-indigo-700 hover:bg-indigo-200'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      onClick={() => toggleAdherent(student)}
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                        student.is_adherent
+                          ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                       }`}
                     >
-                      <Shield className="h-3 w-3" />
-                      {student.role === 'staff' ? 'Staff' : '+ Staff'}
+                      {student.is_adherent ? 'Adhérent ✓' : 'Cotisation'}
                     </button>
-                  )}
 
-                  <button
-                    type="button"
-                    onClick={() => toggleAdherent(student)}
-                    className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                      student.is_adherent
-                        ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    {student.is_adherent ? 'Adhérent' : 'Cotisation'}
-                  </button>
+                    {!isSelf && (
+                      <button
+                        type="button"
+                        onClick={() => handleResetPassword(student)}
+                        title="Générer un mot de passe provisoire"
+                        className="rounded-lg bg-slate-100 p-1.5 text-slate-600 transition hover:bg-slate-200"
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+
+                    {isAdmin && !isSelf && (
+                      confirmDeleteUserId === student.id ? (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteUser(student.id)}
+                          onBlur={() => setConfirmDeleteUserId(null)}
+                          className="rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
+                        >
+                          Confirmer
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteUserId(student.id)}
+                          title="Supprimer ce compte"
+                          className="rounded-lg bg-rose-50 p-1.5 text-rose-600 transition hover:bg-rose-100"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

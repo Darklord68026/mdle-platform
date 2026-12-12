@@ -4,3 +4,4 @@ pub mod auth;
 pub mod pass;
 pub mod users;
 pub mod consoles;
+pub mod community;
