@@ -52,6 +52,9 @@ export interface ConsoleItem {
   name: string;
   games_info: string;
   is_active: boolean;
+  price_solo_cents: number;
+  price_multi_cents: number;
+  terms_text: string;
 }
 
 export interface OpeningWindowItem {
@@ -62,6 +65,14 @@ export interface OpeningWindowItem {
   label: string;
 }
 
+export interface PlayerOption {
+  id: string;
+  first_name: string;
+  last_name: string;
+  class_name: string;
+  is_adherent: boolean;
+}
+
 export interface ConsoleBookingItem {
   id: string;
   console_id: string;
@@ -70,6 +81,9 @@ export interface ConsoleBookingItem {
   user_first_name: string;
   user_last_name: string;
   user_class: string;
+  player_count: number;
+  co_players: string;
+  price_cents: number;
   start_at: number;
   end_at: number;
   checked_in: boolean;

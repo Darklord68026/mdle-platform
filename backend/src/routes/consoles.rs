@@ -21,6 +21,9 @@ pub struct ConsoleItem {
     pub name: String,
     pub games_info: String,
     pub is_active: bool,
+    pub price_solo_cents: i32,
+    pub price_multi_cents: i32,
+    pub terms_text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,6 +31,9 @@ pub struct UpdateConsoleRequest {
     pub console_id: Uuid,
     pub name: String,
     pub games_info: String,
+    pub price_solo_cents: i32,
+    pub price_multi_cents: i32,
+    pub terms_text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +64,15 @@ pub struct DeleteOpeningWindowRequest {
     pub window_id: Uuid,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PlayerOption {
+    pub id: Uuid,
+    pub first_name: String,
+    pub last_name: String,
+    pub class_name: String,
+    pub is_adherent: bool,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct BookingsQuery {
     pub from: i64,
@@ -73,6 +88,9 @@ pub struct BookingItem {
     pub user_first_name: String,
     pub user_last_name: String,
     pub user_class: String,
+    pub player_count: i32,
+    pub co_players: String,
+    pub price_cents: i32,
     pub start_at: i64,
     pub end_at: i64,
     pub checked_in: bool,
@@ -83,6 +101,9 @@ pub struct CreateBookingRequest {
     pub console_id: Uuid,
     pub start_at: i64,
     pub end_at: i64,
+    pub player_count: i32,
+    pub co_players: String,
+    pub accepted_terms: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +123,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/consoles/toggle", post(toggle_console))
         .route("/api/consoles/windows", get(list_windows).post(create_window))
         .route("/api/consoles/windows/delete", post(delete_window))
+        .route("/api/consoles/players", get(list_players))
         .route("/api/consoles/bookings", get(list_bookings).post(create_booking))
         .route("/api/consoles/bookings/cancel", post(cancel_booking))
         .route("/api/consoles/bookings/checkin", post(toggle_checkin))
@@ -129,7 +151,7 @@ async fn list_consoles(
     let consoles = sqlx::query_as!(
         ConsoleItem,
         r#"
-        SELECT id, name, games_info, is_active
+        SELECT id, name, games_info, is_active, price_solo_cents, price_multi_cents, terms_text
         FROM consoles
         ORDER BY created_at ASC, name ASC
         "#
@@ -151,17 +173,27 @@ async fn update_console(
     if name.is_empty() {
         return Err(AppError::BadRequest("Le nom de la console est requis".into()));
     }
+    if payload.price_solo_cents < 0 || payload.price_multi_cents < 0 {
+        return Err(AppError::BadRequest("Les tarifs ne peuvent pas être négatifs".into()));
+    }
 
     let updated = sqlx::query_as!(
         ConsoleItem,
         r#"
         UPDATE consoles
-        SET name = $1, games_info = $2
-        WHERE id = $3
-        RETURNING id, name, games_info, is_active
+        SET name = $1,
+            games_info = $2,
+            price_solo_cents = $3,
+            price_multi_cents = $4,
+            terms_text = $5
+        WHERE id = $6
+        RETURNING id, name, games_info, is_active, price_solo_cents, price_multi_cents, terms_text
         "#,
         name,
         payload.games_info.trim(),
+        payload.price_solo_cents,
+        payload.price_multi_cents,
+        payload.terms_text.trim(),
         payload.console_id
     )
     .fetch_one(&state.db)
@@ -183,7 +215,7 @@ async fn toggle_console(
         UPDATE consoles
         SET is_active = $1
         WHERE id = $2
-        RETURNING id, name, games_info, is_active
+        RETURNING id, name, games_info, is_active, price_solo_cents, price_multi_cents, terms_text
         "#,
         payload.is_active,
         payload.console_id
@@ -286,6 +318,28 @@ async fn delete_window(
     Ok(Json(ActionOkResponse { ok: true }))
 }
 
+async fn list_players(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PlayerOption>>, AppError> {
+    let claims = state.verify_user(&headers)?;
+
+    let players = sqlx::query_as!(
+        PlayerOption,
+        r#"
+        SELECT id, first_name, last_name, class_name, is_adherent
+        FROM profiles
+        WHERE id <> $1
+        ORDER BY last_name ASC, first_name ASC
+        "#,
+        claims.sub
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(players))
+}
+
 async fn list_bookings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -306,6 +360,9 @@ async fn list_bookings(
             p.first_name AS user_first_name,
             p.last_name AS user_last_name,
             p.class_name AS user_class,
+            b.player_count,
+            b.co_players,
+            b.price_cents,
             EXTRACT(EPOCH FROM b.start_at)::BIGINT AS "start_at!",
             EXTRACT(EPOCH FROM b.end_at)::BIGINT AS "end_at!",
             b.checked_in
@@ -333,6 +390,18 @@ async fn create_booking(
     let claims = state.verify_user(&headers)?;
 
     release_expired_no_shows(&state.db).await?;
+
+    if !payload.accepted_terms {
+        return Err(AppError::BadRequest(
+            "Vous devez accepter les conditions d'utilisation pour réserver".into(),
+        ));
+    }
+
+    if !(1..=4).contains(&payload.player_count) {
+        return Err(AppError::BadRequest(
+            "Nombre de joueurs invalide (1 à 4 joueurs)".into(),
+        ));
+    }
 
     let profile = sqlx::query!(
         "SELECT first_name, last_name, class_name, role, is_adherent FROM profiles WHERE id = $1",
@@ -439,7 +508,7 @@ async fn create_booking(
     let mut tx = state.db.begin().await?;
 
     let console = sqlx::query!(
-        "SELECT name, is_active FROM consoles WHERE id = $1 FOR UPDATE",
+        "SELECT name, is_active, price_solo_cents, price_multi_cents FROM consoles WHERE id = $1 FOR UPDATE",
         payload.console_id
     )
     .fetch_optional(&mut *tx)
@@ -473,14 +542,37 @@ async fn create_booking(
         ));
     }
 
+    let co_players_clean: String = payload.co_players.trim().chars().take(180).collect();
+    let effective_player_count = if !co_players_clean.is_empty() && payload.player_count < 2 {
+        2
+    } else {
+        payload.player_count
+    };
+
+    let price_cents = if effective_player_count > 1 {
+        console.price_multi_cents
+    } else {
+        console.price_solo_cents
+    };
+
     let booking_id = sqlx::query_scalar!(
         r#"
-        INSERT INTO console_bookings (console_id, user_id, start_at, end_at)
-        VALUES ($1, $2, to_timestamp($3::double precision), to_timestamp($4::double precision))
+        INSERT INTO console_bookings (
+            console_id, user_id, player_count, co_players, price_cents, accepted_terms, start_at, end_at
+        )
+        VALUES (
+            $1, $2, $3, $4, $5, $6,
+            to_timestamp($7::double precision),
+            to_timestamp($8::double precision)
+        )
         RETURNING id
         "#,
         payload.console_id,
         claims.sub,
+        effective_player_count,
+        co_players_clean,
+        price_cents,
+        payload.accepted_terms,
         payload.start_at as f64,
         payload.end_at as f64
     )
@@ -497,6 +589,9 @@ async fn create_booking(
         user_first_name: profile.first_name,
         user_last_name: profile.last_name,
         user_class: profile.class_name,
+        player_count: effective_player_count,
+        co_players: co_players_clean,
+        price_cents,
         start_at: payload.start_at,
         end_at: payload.end_at,
         checked_in: false,
