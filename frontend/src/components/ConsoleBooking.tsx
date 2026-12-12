@@ -16,10 +16,13 @@ import {
   AlertTriangle,
   Coins,
   UserPlus,
+  Banknote,
+  Wallet,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import type {
   ConsoleBookingItem,
+  ConsoleCashboxSummary,
   ConsoleItem,
   OpeningWindowItem,
   PlayerOption,
@@ -73,6 +76,7 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
   const [windows, setWindows] = useState<OpeningWindowItem[]>([]);
   const [bookings, setBookings] = useState<ConsoleBookingItem[]>([]);
   const [players, setPlayers] = useState<PlayerOption[]>([]);
+  const [cashbox, setCashbox] = useState<ConsoleCashboxSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
@@ -94,8 +98,7 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
   const [editingConsole, setEditingConsole] = useState(false);
   const [editName, setEditName] = useState('');
   const [editGames, setEditGames] = useState('');
-  const [editSoloEuros, setEditSoloEuros] = useState('0.50');
-  const [editMultiEuros, setEditMultiEuros] = useState('1.00');
+  const [editPerPlayerEuros, setEditPerPlayerEuros] = useState('1.00');
   const [editTerms, setEditTerms] = useState('');
 
   // Gestion plages d'ouverture (Staff)
@@ -154,6 +157,13 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
       .catch(() => {});
   }, [token]);
 
+  const loadCashbox = useCallback(() => {
+    if (!isStaff) return;
+    apiFetch<ConsoleCashboxSummary>('/consoles/cashbox', {}, token)
+      .then(setCashbox)
+      .catch(() => {});
+  }, [token, isStaff]);
+
   const loadBookings = useCallback(() => {
     setLoading(true);
     apiFetch<ConsoleBookingItem[]>(
@@ -172,7 +182,8 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
     loadConsoles();
     loadWindows();
     loadPlayers();
-  }, [loadConsoles, loadWindows, loadPlayers]);
+    loadCashbox();
+  }, [loadConsoles, loadWindows, loadPlayers, loadCashbox]);
 
   useEffect(() => {
     loadBookings();
@@ -211,14 +222,14 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
     () =>
       bookings.find(
         (b) =>
-          b.user_id === user.id &&
+          (b.user_id === user.id || b.co_player_ids.includes(user.id)) &&
           b.end_at > nowSec &&
-          (b.checked_in || nowSec <= b.start_at + 300),
+          (b.checked_in || b.is_paid || nowSec <= b.start_at + 300),
       ) ?? null,
     [bookings, user.id, nowSec],
   );
 
-  const guestList = useMemo(
+  const rawGuestList = useMemo(
     () =>
       guestNames
         .split(',')
@@ -227,9 +238,16 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
     [guestNames],
   );
 
-  const remainingCoPlayerSlots = Math.max(0, 3 - selectedCoPlayers.length - guestList.length);
-  const totalPlayers = Math.min(4, 1 + selectedCoPlayers.length + guestList.length);
-  const isMultiplayer = totalPlayers > 1;
+  const effectiveGuestList = useMemo(
+    () => rawGuestList.slice(0, Math.max(0, 3 - selectedCoPlayers.length)),
+    [rawGuestList, selectedCoPlayers.length],
+  );
+
+  const remainingCoPlayerSlots = Math.max(
+    0,
+    3 - selectedCoPlayers.length - effectiveGuestList.length,
+  );
+  const totalPlayers = 1 + selectedCoPlayers.length + effectiveGuestList.length;
 
   function openBookingModal(slot: { startSec: number; endSec: number; label: string }) {
     setModalSlot(slot);
@@ -245,7 +263,7 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
       if (prev.some((p) => p.id === player.id)) {
         return prev.filter((p) => p.id !== player.id);
       }
-      if (prev.length + guestList.length >= 3) return prev;
+      if (prev.length + effectiveGuestList.length >= 3) return prev;
       return [...prev, player];
     });
   }
@@ -256,11 +274,6 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
     setModalError(null);
     setSubmittingModal(true);
 
-    const taggedNames = selectedCoPlayers.map(
-      (p) => `${p.first_name} ${p.last_name} (${p.class_name})`,
-    );
-    const allNames = [...taggedNames, ...guestList].join(', ');
-
     try {
       await apiFetch<ConsoleBookingItem>(
         '/consoles/bookings',
@@ -270,8 +283,8 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
             console_id: activeConsole.id,
             start_at: modalSlot.startSec,
             end_at: modalSlot.endSec,
-            player_count: totalPlayers,
-            co_players: allNames,
+            co_player_ids: selectedCoPlayers.map((p) => p.id),
+            guest_names: effectiveGuestList.join(', '),
             accepted_terms: acceptedTerms,
           }),
         },
@@ -279,6 +292,7 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
       );
       setModalSlot(null);
       loadBookings();
+      loadCashbox();
     } catch (err) {
       setModalError(err instanceof Error ? err.message : 'Impossible de confirmer la réservation');
     } finally {
@@ -298,6 +312,7 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
         token,
       );
       loadBookings();
+      loadCashbox();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erreur lors de l'annulation");
     }
@@ -320,12 +335,32 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
     }
   }
 
+  async function handleTogglePaid(bookingId: string) {
+    setError(null);
+    try {
+      await apiFetch(
+        '/consoles/bookings/pay',
+        {
+          method: 'POST',
+          body: JSON.stringify({ booking_id: bookingId }),
+        },
+        token,
+      );
+      loadBookings();
+      loadCashbox();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erreur lors de l'encaissement");
+    }
+  }
+
   async function handleSaveConsoleDetails(e: React.FormEvent) {
     e.preventDefault();
     if (!activeConsole || !editName.trim()) return;
     setError(null);
-    const soloCents = Math.max(0, Math.round((Number(editSoloEuros.replace(',', '.')) || 0) * 100));
-    const multiCents = Math.max(0, Math.round((Number(editMultiEuros.replace(',', '.')) || 0) * 100));
+    const perPlayerCents = Math.max(
+      0,
+      Math.round((Number(editPerPlayerEuros.replace(',', '.')) || 0) * 100),
+    );
     try {
       const updated = await apiFetch<ConsoleItem>(
         '/consoles/update',
@@ -335,8 +370,7 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
             console_id: activeConsole.id,
             name: editName.trim(),
             games_info: editGames.trim(),
-            price_solo_cents: soloCents,
-            price_multi_cents: multiCents,
+            price_per_player_cents: perPlayerCents,
             terms_text: editTerms.trim(),
           }),
         },
@@ -435,10 +469,8 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
   tomorrow.setDate(tomorrow.getDate() + 1);
   const tomorrowStr = toLocalDateInput(tomorrow);
 
-  const modalPriceCents = activeConsole
-    ? isMultiplayer
-      ? activeConsole.price_multi_cents
-      : activeConsole.price_solo_cents
+  const modalTotalPriceCents = activeConsole
+    ? activeConsole.price_per_player_cents * totalPlayers
     : 0;
 
   return (
@@ -473,8 +505,10 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
                 ))}
             </div>
             <p className="text-xs text-slate-500">
-              Sessions de 20 min • Solo {activeConsole ? formatPrice(activeConsole.price_solo_cents) : ''} / Multi{' '}
-              {activeConsole ? formatPrice(activeConsole.price_multi_cents) : ''}
+              Sessions de 20 min •{' '}
+              <strong>
+                {activeConsole ? formatPrice(activeConsole.price_per_player_cents) : '1,00 €'} / joueur
+              </strong>
             </p>
           </div>
         </div>
@@ -516,6 +550,42 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
         )}
       </div>
 
+      {/* Suivi de caisse console pour le bureau (Staff) */}
+      {isStaff && cashbox && (
+        <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs">
+          <div className="mb-2 flex items-center gap-1.5 font-bold text-emerald-950">
+            <Wallet className="h-4 w-4 text-emerald-700" />
+            <span>Caisse Console (Trésorerie MDLE)</span>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <div className="rounded-lg bg-white p-2.5 shadow-2xs">
+              <p className="text-[11px] text-slate-500">Encaissé aujourd&apos;hui</p>
+              <p className="mt-0.5 text-sm font-black text-emerald-700">
+                {formatPrice(cashbox.today_paid_cents)}
+              </p>
+              <p className="text-[10px] text-slate-400">
+                {cashbox.today_paid_sessions}{' '}
+                {cashbox.today_paid_sessions > 1 ? 'parties réglées' : 'partie réglée'}
+              </p>
+            </div>
+            <div className="rounded-lg bg-white p-2.5 shadow-2xs">
+              <p className="text-[11px] text-slate-500">À encaisser (jour)</p>
+              <p className="mt-0.5 text-sm font-black text-amber-600">
+                {formatPrice(cashbox.today_pending_cents)}
+              </p>
+              <p className="text-[10px] text-slate-400">En attente comptoir</p>
+            </div>
+            <div className="rounded-lg bg-white p-2.5 shadow-2xs">
+              <p className="text-[11px] text-slate-500">Cumul du mois</p>
+              <p className="mt-0.5 text-sm font-black text-slate-800">
+                {formatPrice(cashbox.month_paid_cents)}
+              </p>
+              <p className="text-[10px] text-slate-400">Amortissement matériel</p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {activeConsole && (
         <div className="mb-4 rounded-xl bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -530,8 +600,9 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
                   onClick={() => {
                     setEditName(activeConsole.name);
                     setEditGames(activeConsole.games_info);
-                    setEditSoloEuros((activeConsole.price_solo_cents / 100).toFixed(2));
-                    setEditMultiEuros((activeConsole.price_multi_cents / 100).toFixed(2));
+                    setEditPerPlayerEuros(
+                      (activeConsole.price_per_player_cents / 100).toFixed(2),
+                    );
                     setEditTerms(activeConsole.terms_text);
                     setEditingConsole((prev) => !prev);
                   }}
@@ -571,7 +642,7 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
               onSubmit={handleSaveConsoleDetails}
               className="mt-3 space-y-2.5 border-t border-slate-200 pt-3"
             >
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2 sm:grid-cols-3">
                 <div>
                   <label className="mb-1 block text-[11px] font-semibold text-slate-700">Nom</label>
                   <input
@@ -593,32 +664,16 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                   />
                 </div>
-              </div>
-
-              <div className="grid gap-2 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-semibold text-slate-700">
-                    Tarif Solo (€)
+                    Tarif par joueur (€)
                   </label>
                   <input
                     type="number"
-                    step="0.10"
+                    step="0.50"
                     min="0"
-                    value={editSoloEuros}
-                    onChange={(e) => setEditSoloEuros(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">
-                    Tarif À plusieurs 2–4 joueurs (€)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.10"
-                    min="0"
-                    value={editMultiEuros}
-                    onChange={(e) => setEditMultiEuros(e.target.value)}
+                    value={editPerPlayerEuros}
+                    onChange={(e) => setEditPerPlayerEuros(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                   />
                 </div>
@@ -760,16 +815,23 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
                   {myUpcomingBooking.player_count > 1
                     ? `${myUpcomingBooking.player_count} joueurs${myUpcomingBooking.co_players ? ` (${myUpcomingBooking.co_players})` : ''}`
                     : 'Mode Solo (1 joueur)'}{' '}
-                  • Présence requise dans les 5 premières minutes
+                  •{' '}
+                  {myUpcomingBooking.is_paid ? (
+                    <strong className="text-emerald-700">Réglé au bureau</strong>
+                  ) : (
+                    <span>À régler au comptoir (retard max 5 min)</span>
+                  )}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => handleCancelBooking(myUpcomingBooking.id)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-2.5 py-1.5 font-semibold text-rose-600 shadow-2xs hover:bg-rose-50"
-              >
-                <Trash2 className="h-3.5 w-3.5" /> Annuler
-              </button>
+              {myUpcomingBooking.user_id === user.id && (
+                <button
+                  type="button"
+                  onClick={() => handleCancelBooking(myUpcomingBooking.id)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-2.5 py-1.5 font-semibold text-rose-600 shadow-2xs hover:bg-rose-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Annuler
+                </button>
+              )}
             </div>
           )}
 
@@ -796,21 +858,26 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
                     b.end_at > slot.startSec,
                 );
                 const booking =
-                  rawBooking && !rawBooking.checked_in && nowSec > rawBooking.start_at + 300
+                  rawBooking &&
+                  !rawBooking.checked_in &&
+                  !rawBooking.is_paid &&
+                  nowSec > rawBooking.start_at + 300
                     ? undefined
                     : rawBooking;
 
                 const isExpiredToBook = nowSec > slot.startSec + 300;
-                const isMine = booking?.user_id === user.id;
+                const isMine =
+                  booking?.user_id === user.id ||
+                  Boolean(booking?.co_player_ids.includes(user.id));
                 const lateSecondsLeft =
-                  booking && !booking.checked_in && nowSec >= booking.start_at
+                  booking && !booking.checked_in && !booking.is_paid && nowSec >= booking.start_at
                     ? Math.max(0, booking.start_at + 300 - nowSec)
                     : null;
 
                 return (
                   <div
                     key={slot.startSec}
-                    className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs transition ${
+                    className={`flex flex-col justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs transition ${
                       isMine
                         ? 'border-indigo-300 bg-indigo-50/70'
                         : booking
@@ -820,96 +887,121 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
                             : 'border-slate-200 bg-white hover:border-indigo-300'
                     }`}
                   >
-                    <div className="min-w-0 pr-2">
-                      <div className="flex items-center gap-1.5 font-mono font-bold text-slate-800">
-                        <Clock className="h-3.5 w-3.5 text-slate-400" />
-                        <span>{slot.label}</span>
-                        {slot.windowLabel && (
-                          <span className="font-sans text-[10px] font-medium text-slate-400">
-                            • {slot.windowLabel}
-                          </span>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-mono font-bold text-slate-800">
+                          <Clock className="h-3.5 w-3.5 text-slate-400" />
+                          <span>{slot.label}</span>
+                          {slot.windowLabel && (
+                            <span className="font-sans text-[10px] font-medium text-slate-400">
+                              • {slot.windowLabel}
+                            </span>
+                          )}
+                        </div>
+
+                        {booking ? (
+                          <div className="mt-0.5 text-slate-600">
+                            <p className="truncate">
+                              {isMine ? (
+                                <strong className="text-indigo-700">Votre créneau</strong>
+                              ) : (
+                                <>
+                                  {booking.user_first_name} {booking.user_last_name} ({booking.user_class})
+                                </>
+                              )}
+                              <span className="ml-1 rounded bg-slate-200/80 px-1.5 py-0.2 text-[10px] font-semibold text-slate-700">
+                                {booking.player_count}J • {formatPrice(booking.price_cents)}
+                              </span>
+                            </p>
+                            {booking.co_players && (
+                              <p className="truncate text-[11px] text-slate-500">
+                                Avec : {booking.co_players}
+                              </p>
+                            )}
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                              {booking.is_paid ? (
+                                <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                                  <CheckCircle2 className="h-2.5 w-2.5" /> Payé
+                                </span>
+                              ) : (
+                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                                  Non payé
+                                </span>
+                              )}
+                              {booking.checked_in && (
+                                <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-700">
+                                  • Installé
+                                </span>
+                              )}
+                              {lateSecondsLeft !== null && (
+                                <span className="text-[10px] font-semibold text-amber-600">
+                                  • Retard ({Math.ceil(lateSecondsLeft / 60)} min)
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="mt-0.5 text-slate-400">
+                            {isExpiredToBook ? 'Créneau passé' : 'Disponible'}
+                          </p>
                         )}
                       </div>
 
-                      {booking ? (
-                        <div className="mt-0.5 text-slate-600">
-                          <p className="truncate">
-                            {isMine ? (
-                              <strong className="text-indigo-700">Votre créneau</strong>
-                            ) : (
-                              <>
-                                {booking.user_first_name} {booking.user_last_name} ({booking.user_class})
-                              </>
-                            )}
-                            {booking.player_count > 1 && (
-                              <span className="ml-1 rounded bg-slate-200/80 px-1.5 py-0.2 text-[10px] font-semibold text-slate-700">
-                                {booking.player_count}J
-                              </span>
-                            )}
-                            {booking.checked_in ? (
-                              <span className="ml-1.5 inline-flex items-center gap-0.5 font-semibold text-emerald-700">
-                                <CheckCircle2 className="h-3 w-3" /> Installé
-                              </span>
-                            ) : lateSecondsLeft !== null ? (
-                              <span className="ml-1.5 font-semibold text-amber-600">
-                                • Retard ({Math.ceil(lateSecondsLeft / 60)} min)
-                              </span>
-                            ) : null}
-                          </p>
-                          {booking.co_players && (
-                            <p className="truncate text-[11px] text-slate-500">
-                              Avec : {booking.co_players}
-                            </p>
-                          )}
-                        </div>
-                      ) : (
-                        <p className="mt-0.5 text-slate-400">
-                          {isExpiredToBook ? 'Créneau passé' : 'Disponible'}
-                        </p>
+                      {!booking && !isExpiredToBook && (
+                        <button
+                          type="button"
+                          disabled={!canBook}
+                          onClick={() => openBookingModal(slot)}
+                          className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                        >
+                          Réserver
+                        </button>
                       )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1">
-                      {booking ? (
-                        <>
-                          {isStaff && (
+                    {booking && (isStaff || booking.user_id === user.id) && (
+                      <div className="flex flex-wrap items-center justify-end gap-1 border-t border-slate-200/70 pt-2">
+                        {isStaff && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleTogglePaid(booking.id)}
+                              title="Marquer la session comme encaissée"
+                              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-semibold transition ${
+                                booking.is_paid
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+                              }`}
+                            >
+                              <Banknote className="h-3 w-3" />
+                              {booking.is_paid ? 'Encaissé' : 'Encaisser'}
+                            </button>
                             <button
                               type="button"
                               onClick={() => handleToggleCheckin(booking.id)}
                               title="Valider la présence à la console"
-                              className={`rounded-lg px-2 py-1.5 font-semibold transition ${
+                              className={`rounded-lg px-2 py-1 font-semibold transition ${
                                 booking.checked_in
-                                  ? 'bg-emerald-600 text-white'
+                                  ? 'bg-slate-800 text-white'
                                   : 'bg-slate-200 text-slate-700 hover:bg-slate-300'
                               }`}
                             >
                               Présent
                             </button>
-                          )}
-                          {(isMine || isStaff) && (
-                            <button
-                              type="button"
-                              onClick={() => handleCancelBooking(booking.id)}
-                              title="Libérer le créneau"
-                              className="rounded-lg bg-rose-50 px-2 py-1.5 font-semibold text-rose-600 hover:bg-rose-100"
-                            >
-                              Annuler
-                            </button>
-                          )}
-                        </>
-                      ) : (
-                        !isExpiredToBook && (
+                          </>
+                        )}
+                        {(booking.user_id === user.id || isStaff) && (
                           <button
                             type="button"
-                            disabled={!canBook}
-                            onClick={() => openBookingModal(slot)}
-                            className="rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                            onClick={() => handleCancelBooking(booking.id)}
+                            title="Libérer le créneau"
+                            className="rounded-lg bg-rose-50 px-2 py-1 font-semibold text-rose-600 hover:bg-rose-100"
                           >
-                            Réserver
+                            Annuler
                           </button>
-                        )
-                      )}
-                    </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -930,7 +1022,8 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
                   {activeConsole.name} • {modalSlot.label}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  {DAYS_FR[dayInfo.dayOfWeek]} {selectedDate.split('-').reverse().join('/')} (20 min)
+                  {DAYS_FR[dayInfo.dayOfWeek]} {selectedDate.split('-').reverse().join('/')} (20 min •{' '}
+                  {formatPrice(activeConsole.price_per_player_cents)} / joueur)
                 </p>
               </div>
               <button
@@ -943,7 +1036,6 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
             </div>
 
             <form onSubmit={handleConfirmBooking} className="space-y-4">
-              {/* Sélection des coéquipiers qui pilote automatiquement le tarif */}
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
                 <div className="mb-2 flex items-center justify-between">
                   <label className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
@@ -951,13 +1043,13 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
                     <span>Avec qui joues-tu ? (optionnel)</span>
                   </label>
                   <span className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-0.5 text-[11px] font-bold text-indigo-700 shadow-2xs">
-                    {isMultiplayer ? <Users className="h-3 w-3" /> : <User className="h-3 w-3" />}
+                    {totalPlayers > 1 ? <Users className="h-3 w-3" /> : <User className="h-3 w-3" />}
                     {totalPlayers} {totalPlayers > 1 ? 'joueurs' : 'joueur'}
                   </span>
                 </div>
 
                 <p className="mb-2.5 text-[11px] text-slate-500">
-                  Laisse vide pour jouer en <strong>Solo ({formatPrice(activeConsole.price_solo_cents)})</strong>, ou ajoute jusqu&apos;à 3 camarades pour passer automatiquement au tarif <strong>Multi ({formatPrice(activeConsole.price_multi_cents)})</strong>.
+                  Tarif fixé à <strong>{formatPrice(activeConsole.price_per_player_cents)} par joueur</strong>. Le délai anti-squat de 48h s&apos;applique aussi aux camarades inscrits sélectionnés.
                 </p>
 
                 {selectedCoPlayers.length > 0 && (
@@ -1010,32 +1102,29 @@ export function ConsoleBooking({ token, user, onStatusLoaded }: ConsoleBookingPr
 
                 <input
                   type="text"
-                  placeholder="Ou écrire un nom manuellement (séparés par une virgule)..."
+                  placeholder="Ou ajouter un invité non inscrit (séparés par une virgule)..."
                   value={guestNames}
                   onChange={(e) => setGuestNames(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
                 />
               </div>
 
-              {/* Récapitulatif dynamique du prix */}
               <div className="flex items-center justify-between rounded-xl border border-indigo-200 bg-indigo-50/80 px-4 py-3">
                 <div className="flex items-center gap-2 text-xs text-indigo-950">
                   <Coins className="h-4 w-4 shrink-0 text-indigo-600" />
                   <div>
                     <p className="font-bold">
-                      {isMultiplayer
-                        ? `Tarif Groupe (${totalPlayers} joueurs)`
-                        : 'Tarif Solo (1 joueur)'}
+                      Total à régler ({totalPlayers} ×{' '}
+                      {formatPrice(activeConsole.price_per_player_cents)})
                     </p>
-                    <p className="text-[11px] text-indigo-800">À régler au comptoir avant la partie</p>
+                    <p className="text-[11px] text-indigo-800">À payer au comptoir avant la partie</p>
                   </div>
                 </div>
                 <span className="text-lg font-black text-indigo-700">
-                  {formatPrice(modalPriceCents)}
+                  {formatPrice(modalTotalPriceCents)}
                 </span>
               </div>
 
-              {/* Conditions d'utilisation */}
               <div>
                 <p className="mb-1.5 text-xs font-bold text-slate-700">
                   Conditions d&apos;utilisation du matériel

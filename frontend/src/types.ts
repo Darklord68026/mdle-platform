@@ -52,8 +52,7 @@ export interface ConsoleItem {
   name: string;
   games_info: string;
   is_active: boolean;
-  price_solo_cents: number;
-  price_multi_cents: number;
+  price_per_player_cents: number;
   terms_text: string;
 }
 
@@ -82,9 +81,18 @@ export interface ConsoleBookingItem {
   user_last_name: string;
   user_class: string;
   player_count: number;
+  co_player_ids: string[];
   co_players: string;
   price_cents: number;
+  is_paid: boolean;
   start_at: number;
   end_at: number;
   checked_in: boolean;
+}
+
+export interface ConsoleCashboxSummary {
+  today_paid_cents: number;
+  today_pending_cents: number;
+  today_paid_sessions: number;
+  month_paid_cents: number;
 }

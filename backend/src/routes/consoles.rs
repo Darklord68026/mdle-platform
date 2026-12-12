@@ -21,8 +21,7 @@ pub struct ConsoleItem {
     pub name: String,
     pub games_info: String,
     pub is_active: bool,
-    pub price_solo_cents: i32,
-    pub price_multi_cents: i32,
+    pub price_per_player_cents: i32,
     pub terms_text: String,
 }
 
@@ -31,8 +30,7 @@ pub struct UpdateConsoleRequest {
     pub console_id: Uuid,
     pub name: String,
     pub games_info: String,
-    pub price_solo_cents: i32,
-    pub price_multi_cents: i32,
+    pub price_per_player_cents: i32,
     pub terms_text: String,
 }
 
@@ -89,8 +87,10 @@ pub struct BookingItem {
     pub user_last_name: String,
     pub user_class: String,
     pub player_count: i32,
+    pub co_player_ids: Vec<Uuid>,
     pub co_players: String,
     pub price_cents: i32,
+    pub is_paid: bool,
     pub start_at: i64,
     pub end_at: i64,
     pub checked_in: bool,
@@ -101,14 +101,22 @@ pub struct CreateBookingRequest {
     pub console_id: Uuid,
     pub start_at: i64,
     pub end_at: i64,
-    pub player_count: i32,
-    pub co_players: String,
+    pub co_player_ids: Vec<Uuid>,
+    pub guest_names: String,
     pub accepted_terms: bool,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct BookingActionRequest {
     pub booking_id: Uuid,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CashboxSummary {
+    pub today_paid_cents: i64,
+    pub today_pending_cents: i64,
+    pub today_paid_sessions: i64,
+    pub month_paid_cents: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,9 +132,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/consoles/windows", get(list_windows).post(create_window))
         .route("/api/consoles/windows/delete", post(delete_window))
         .route("/api/consoles/players", get(list_players))
+        .route("/api/consoles/cashbox", get(get_cashbox))
         .route("/api/consoles/bookings", get(list_bookings).post(create_booking))
         .route("/api/consoles/bookings/cancel", post(cancel_booking))
         .route("/api/consoles/bookings/checkin", post(toggle_checkin))
+        .route("/api/consoles/bookings/pay", post(toggle_paid))
 }
 
 async fn release_expired_no_shows(db: &sqlx::PgPool) -> Result<(), AppError> {
@@ -134,11 +144,65 @@ async fn release_expired_no_shows(db: &sqlx::PgPool) -> Result<(), AppError> {
         r#"
         DELETE FROM console_bookings
         WHERE checked_in = FALSE
+          AND is_paid = FALSE
           AND start_at + INTERVAL '5 minutes' < NOW()
         "#
     )
     .execute(db)
     .await?;
+    Ok(())
+}
+
+async fn check_player_eligibility(
+    db: &sqlx::PgPool,
+    player_id: Uuid,
+    player_label: &str,
+    target_start_at: i64,
+) -> Result<(), AppError> {
+    let active_count = sqlx::query_scalar!(
+        r#"
+        SELECT COUNT(*) AS "count!"
+        FROM console_bookings
+        WHERE (user_id = $1 OR $1 = ANY(co_player_ids))
+          AND end_at > NOW()
+        "#,
+        player_id
+    )
+    .fetch_one(db)
+    .await?;
+
+    if active_count >= 1 {
+        return Err(AppError::BadRequest(format!(
+            "{} a déjà une réservation console à venir",
+            player_label
+        )));
+    }
+
+    let recent_booking = sqlx::query!(
+        r#"
+        SELECT EXTRACT(EPOCH FROM end_at)::BIGINT AS "end_at!"
+        FROM console_bookings
+        WHERE (user_id = $1 OR $1 = ANY(co_player_ids))
+          AND ABS(EXTRACT(EPOCH FROM start_at)::BIGINT - $2) < $3
+        ORDER BY start_at DESC
+        LIMIT 1
+        "#,
+        player_id,
+        target_start_at,
+        ANTI_SQUAT_SEC
+    )
+    .fetch_optional(db)
+    .await?;
+
+    if let Some(prev) = recent_booking {
+        let unlock_sec = prev.end_at + ANTI_SQUAT_SEC;
+        let remaining_hours = ((unlock_sec - target_start_at).max(3600) + 3599) / 3600;
+        return Err(AppError::BadRequest(format!(
+            "Délai anti-squat (48h) : {} doit attendre encore environ {}h avant de rejouer",
+            player_label, remaining_hours
+        )));
+    }
+
     Ok(())
 }
 
@@ -151,7 +215,7 @@ async fn list_consoles(
     let consoles = sqlx::query_as!(
         ConsoleItem,
         r#"
-        SELECT id, name, games_info, is_active, price_solo_cents, price_multi_cents, terms_text
+        SELECT id, name, games_info, is_active, price_per_player_cents, terms_text
         FROM consoles
         ORDER BY created_at ASC, name ASC
         "#
@@ -173,8 +237,8 @@ async fn update_console(
     if name.is_empty() {
         return Err(AppError::BadRequest("Le nom de la console est requis".into()));
     }
-    if payload.price_solo_cents < 0 || payload.price_multi_cents < 0 {
-        return Err(AppError::BadRequest("Les tarifs ne peuvent pas être négatifs".into()));
+    if payload.price_per_player_cents < 0 {
+        return Err(AppError::BadRequest("Le tarif ne peut pas être négatif".into()));
     }
 
     let updated = sqlx::query_as!(
@@ -183,16 +247,14 @@ async fn update_console(
         UPDATE consoles
         SET name = $1,
             games_info = $2,
-            price_solo_cents = $3,
-            price_multi_cents = $4,
-            terms_text = $5
-        WHERE id = $6
-        RETURNING id, name, games_info, is_active, price_solo_cents, price_multi_cents, terms_text
+            price_per_player_cents = $3,
+            terms_text = $4
+        WHERE id = $5
+        RETURNING id, name, games_info, is_active, price_per_player_cents, terms_text
         "#,
         name,
         payload.games_info.trim(),
-        payload.price_solo_cents,
-        payload.price_multi_cents,
+        payload.price_per_player_cents,
         payload.terms_text.trim(),
         payload.console_id
     )
@@ -215,7 +277,7 @@ async fn toggle_console(
         UPDATE consoles
         SET is_active = $1
         WHERE id = $2
-        RETURNING id, name, games_info, is_active, price_solo_cents, price_multi_cents, terms_text
+        RETURNING id, name, games_info, is_active, price_per_player_cents, terms_text
         "#,
         payload.is_active,
         payload.console_id
@@ -340,6 +402,67 @@ async fn list_players(
     Ok(Json(players))
 }
 
+async fn get_cashbox(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<CashboxSummary>, AppError> {
+    let _staff = state.require_staff(&headers).await?;
+
+    release_expired_no_shows(&state.db).await?;
+
+    let today_paid_cents = sqlx::query_scalar!(
+        r#"
+        SELECT COALESCE(SUM(price_cents), 0)::BIGINT AS "total!"
+        FROM console_bookings
+        WHERE is_paid = TRUE
+          AND (start_at AT TIME ZONE 'Europe/Paris')::DATE = (NOW() AT TIME ZONE 'Europe/Paris')::DATE
+        "#
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let today_pending_cents = sqlx::query_scalar!(
+        r#"
+        SELECT COALESCE(SUM(price_cents), 0)::BIGINT AS "total!"
+        FROM console_bookings
+        WHERE is_paid = FALSE
+          AND (start_at AT TIME ZONE 'Europe/Paris')::DATE = (NOW() AT TIME ZONE 'Europe/Paris')::DATE
+        "#
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let today_paid_sessions = sqlx::query_scalar!(
+        r#"
+        SELECT COUNT(*) AS "count!"
+        FROM console_bookings
+        WHERE is_paid = TRUE
+          AND (start_at AT TIME ZONE 'Europe/Paris')::DATE = (NOW() AT TIME ZONE 'Europe/Paris')::DATE
+        "#
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let month_paid_cents = sqlx::query_scalar!(
+        r#"
+        SELECT COALESCE(SUM(price_cents), 0)::BIGINT AS "total!"
+        FROM console_bookings
+        WHERE is_paid = TRUE
+          AND DATE_TRUNC('month', start_at AT TIME ZONE 'Europe/Paris')
+            = DATE_TRUNC('month', NOW() AT TIME ZONE 'Europe/Paris')
+        "#
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok(Json(CashboxSummary {
+        today_paid_cents,
+        today_pending_cents,
+        today_paid_sessions,
+        month_paid_cents,
+    }))
+}
+
 async fn list_bookings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -361,8 +484,10 @@ async fn list_bookings(
             p.last_name AS user_last_name,
             p.class_name AS user_class,
             b.player_count,
+            b.co_player_ids,
             b.co_players,
             b.price_cents,
+            b.is_paid,
             EXTRACT(EPOCH FROM b.start_at)::BIGINT AS "start_at!",
             EXTRACT(EPOCH FROM b.end_at)::BIGINT AS "end_at!",
             b.checked_in
@@ -394,12 +519,6 @@ async fn create_booking(
     if !payload.accepted_terms {
         return Err(AppError::BadRequest(
             "Vous devez accepter les conditions d'utilisation pour réserver".into(),
-        ));
-    }
-
-    if !(1..=4).contains(&payload.player_count) {
-        return Err(AppError::BadRequest(
-            "Nombre de joueurs invalide (1 à 4 joueurs)".into(),
         ));
     }
 
@@ -460,55 +579,58 @@ async fn create_booking(
         ));
     }
 
-    if profile.role != "staff" {
-        let active_count = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(*) AS "count!"
-            FROM console_bookings
-            WHERE user_id = $1
-              AND end_at > NOW()
-            "#,
-            claims.sub
-        )
-        .fetch_one(&state.db)
-        .await?;
-
-        if active_count >= 1 {
-            return Err(AppError::BadRequest(
-                "Vous avez déjà une réservation à venir (annulez-la avant d'en prendre une autre)".into(),
-            ));
-        }
-
-        let recent_booking = sqlx::query!(
-            r#"
-            SELECT EXTRACT(EPOCH FROM end_at)::BIGINT AS "end_at!"
-            FROM console_bookings
-            WHERE user_id = $1
-              AND ABS(EXTRACT(EPOCH FROM start_at)::BIGINT - $2) < $3
-            ORDER BY start_at DESC
-            LIMIT 1
-            "#,
-            claims.sub,
-            payload.start_at,
-            ANTI_SQUAT_SEC
-        )
-        .fetch_optional(&state.db)
-        .await?;
-
-        if let Some(prev) = recent_booking {
-            let unlock_sec = prev.end_at + ANTI_SQUAT_SEC;
-            let remaining_hours = ((unlock_sec - payload.start_at).max(3600) + 3599) / 3600;
-            return Err(AppError::BadRequest(format!(
-                "Délai anti-squat (48h) : attendez encore environ {}h entre deux parties",
-                remaining_hours
-            )));
+    // Dédupliquer et valider les co-joueurs inscrits
+    let mut unique_co_ids: Vec<Uuid> = Vec::new();
+    for id in payload.co_player_ids {
+        if id != claims.sub && !unique_co_ids.contains(&id) {
+            unique_co_ids.push(id);
         }
     }
+
+    let guest_items: Vec<String> = payload
+        .guest_names
+        .split(',')
+        .map(|s| s.trim().chars().take(40).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let total_players = 1 + (unique_co_ids.len() as i32) + (guest_items.len() as i32);
+    if total_players > 4 {
+        return Err(AppError::BadRequest(
+            "Maximum 4 joueurs par partie (vous + 3 camarades)".into(),
+        ));
+    }
+
+    // Vérifier l'éligibilité anti-squat (48h) du réservant
+    if profile.role != "staff" {
+        check_player_eligibility(&state.db, claims.sub, "Vous", payload.start_at).await?;
+    }
+
+    // Vérifier chaque co-joueur inscrit (existence + règle anti-squat 48h)
+    let mut co_labels: Vec<String> = Vec::new();
+    for co_id in &unique_co_ids {
+        let co_profile = sqlx::query!(
+            "SELECT first_name, last_name, class_name, role FROM profiles WHERE id = $1",
+            co_id
+        )
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("Un des co-joueurs sélectionnés est introuvable".into()))?;
+
+        let label = format!("{} {} ({})", co_profile.first_name, co_profile.last_name, co_profile.class_name);
+        if co_profile.role != "staff" {
+            check_player_eligibility(&state.db, *co_id, &label, payload.start_at).await?;
+        }
+        co_labels.push(label);
+    }
+
+    co_labels.extend(guest_items);
+    let co_players_text: String = co_labels.join(", ").chars().take(200).collect();
 
     let mut tx = state.db.begin().await?;
 
     let console = sqlx::query!(
-        "SELECT name, is_active, price_solo_cents, price_multi_cents FROM consoles WHERE id = $1 FOR UPDATE",
+        "SELECT name, is_active, price_per_player_cents FROM consoles WHERE id = $1 FOR UPDATE",
         payload.console_id
     )
     .fetch_optional(&mut *tx)
@@ -542,36 +664,26 @@ async fn create_booking(
         ));
     }
 
-    let co_players_clean: String = payload.co_players.trim().chars().take(180).collect();
-    let effective_player_count = if !co_players_clean.is_empty() && payload.player_count < 2 {
-        2
-    } else {
-        payload.player_count
-    };
-
-    let price_cents = if effective_player_count > 1 {
-        console.price_multi_cents
-    } else {
-        console.price_solo_cents
-    };
+    let total_price_cents = console.price_per_player_cents * total_players;
 
     let booking_id = sqlx::query_scalar!(
         r#"
         INSERT INTO console_bookings (
-            console_id, user_id, player_count, co_players, price_cents, accepted_terms, start_at, end_at
+            console_id, user_id, player_count, co_player_ids, co_players, price_cents, accepted_terms, start_at, end_at
         )
         VALUES (
-            $1, $2, $3, $4, $5, $6,
-            to_timestamp($7::double precision),
-            to_timestamp($8::double precision)
+            $1, $2, $3, $4, $5, $6, $7,
+            to_timestamp($8::double precision),
+            to_timestamp($9::double precision)
         )
         RETURNING id
         "#,
         payload.console_id,
         claims.sub,
-        effective_player_count,
-        co_players_clean,
-        price_cents,
+        total_players,
+        &unique_co_ids,
+        co_players_text,
+        total_price_cents,
         payload.accepted_terms,
         payload.start_at as f64,
         payload.end_at as f64
@@ -589,9 +701,11 @@ async fn create_booking(
         user_first_name: profile.first_name,
         user_last_name: profile.last_name,
         user_class: profile.class_name,
-        player_count: effective_player_count,
-        co_players: co_players_clean,
-        price_cents,
+        player_count: total_players,
+        co_player_ids: unique_co_ids,
+        co_players: co_players_text,
+        price_cents: total_price_cents,
+        is_paid: false,
         start_at: payload.start_at,
         end_at: payload.end_at,
         checked_in: false,
@@ -636,6 +750,28 @@ async fn toggle_checkin(
 
     sqlx::query!(
         "UPDATE console_bookings SET checked_in = NOT checked_in WHERE id = $1",
+        payload.booking_id
+    )
+    .execute(&state.db)
+    .await?;
+
+    Ok(Json(ActionOkResponse { ok: true }))
+}
+
+async fn toggle_paid(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<BookingActionRequest>,
+) -> Result<Json<ActionOkResponse>, AppError> {
+    let _staff = state.require_staff(&headers).await?;
+
+    sqlx::query!(
+        r#"
+        UPDATE console_bookings
+        SET is_paid = NOT is_paid,
+            checked_in = CASE WHEN NOT is_paid THEN TRUE ELSE checked_in END
+        WHERE id = $1
+        "#,
         payload.booking_id
     )
     .execute(&state.db)
